@@ -1,0 +1,86 @@
+import json
+import os
+import gspread
+import requests
+from google.oauth2.service_account import Credentials
+
+SPREADSHEET_NAME = "Thndr_Agent_Brain"
+
+
+def parse_num(val):
+  if val is None or val == "":
+    return 0.0
+  if isinstance(val, (int, float)):
+    return float(val)
+  cleaned = (
+      str(val)
+      .replace("٬", "")
+      .replace("٫", ".")
+      .replace(",", "")
+      .replace("%", "")
+      .strip()
+  )
+  try:
+    return float(cleaned)
+  except ValueError:
+    return 0.0
+
+
+def send_telegram(token: str, chat_id: str, text: str):
+  url = f"https://api.telegram.org/bot{token}/sendMessage"
+  payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+  resp = requests.post(url, json=payload, timeout=20)
+  resp.raise_for_status()
+  return resp.json()
+
+
+def main():
+  sa_raw = os.environ["GOOGLE_SA_JSON"]
+  bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
+  chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+  sa_info = json.loads(sa_raw)
+  scopes = [
+      "https://www.googleapis.com/auth/spreadsheets.readonly",
+      "https://www.googleapis.com/auth/drive.readonly",
+  ]
+  creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
+  client = gspread.authorize(creds)
+
+  sheet = client.open(SPREADSHEET_NAME)
+  portfolio = sheet.worksheet("Portfolio").get_all_records()
+
+  total_value = sum(parse_num(r.get("Total_Value_EGP")) for r in portfolio)
+  cash_value = 0.0
+  gold_value = 0.0
+
+  for r in portfolio:
+    name = str(r.get("Asset_Name", "")).strip()
+    atype = str(r.get("Type", "")).strip().lower()
+    val = parse_num(r.get("Total_Value_EGP"))
+    if name == "المحفظة" or atype == "cash":
+      cash_value += val
+    if "gold" in name.lower() or "ذهب" in name or atype == "gold":
+      gold_value += val
+
+  reserve_min = total_value * 0.15
+  deployable_cash = max(0.0, cash_value - reserve_min)
+  tranche_amount = deployable_cash / 3.0
+  gold_pct = (gold_value / total_value * 100.0) if total_value else 0.0
+  cash_pct = (cash_value / total_value * 100.0) if total_value else 0.0
+
+  msg = (
+      "<b>📊 تقرير Thndr Agent Brain</b>\n"
+      f"• إجمالي المحفظة: <b>{total_value:,.2f} ج.م</b>\n"
+      f"• الكاش المتاح: <b>{cash_value:,.2f} ج.م</b> ({cash_pct:.2f}%)\n"
+      f"• الذهب: <b>{gold_value:,.2f} ج.م</b> ({gold_pct:.2f}% / المستهدف 25%)\n"
+      f"• احتياطي الكاش (15%): {reserve_min:,.2f} ج.م\n"
+      f"• الدفعة المقترحة (1 من 3): <b>{tranche_amount:,.2f} ج.م</b>\n\n"
+      "⏸ <b>HARD_STOP:</b> بانتظار موافقتك اليدوية قبل تسجيل أو تنفيذ أي قرار."
+  )
+  send_telegram(bot_token, chat_id, msg)
+
+
+if __name__ == "__main__":
+  main()
+  
